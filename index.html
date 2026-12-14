@@ -322,12 +322,20 @@
           <div id="tts-status" class="text-xs sm:text-sm text-muted">點擊任意句子旁邊的喇叭圖示可單句朗讀</div>
         </div>
 
-        <div class="flex items-center gap-2">
-          <span class="text-xs text-muted">語速：</span>
-          <div class="inline-flex rounded-lg surface-subtle p-0.5 text-xs font-medium">
-            <button data-rate="0.75" class="rate-btn px-2 py-1 rounded-md text-muted">0.75x</button>
-            <button data-rate="0.95" class="rate-btn px-2 py-1 rounded-md bg-amber-500 text-white">正常</button>
-            <button data-rate="1.2" class="rate-btn px-2 py-1 rounded-md text-muted">1.2x</button>
+        <div class="flex flex-wrap items-center gap-2.5">
+          <div class="flex items-center gap-1.5">
+            <span class="text-xs text-muted">口音：</span>
+            <select id="voice-select" class="max-w-[175px] truncate px-2 py-1 rounded-lg text-xs font-medium surface-subtle border border-theme focus:outline-none focus:ring-2 focus:ring-amber-500" title="選擇英式英語人聲">
+              <option value="-1">英式英語（自動精選）</option>
+            </select>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <span class="text-xs text-muted">語速：</span>
+            <div class="inline-flex rounded-lg surface-subtle p-0.5 text-xs font-medium">
+              <button data-rate="0.75" class="rate-btn px-2 py-1 rounded-md text-muted">0.75x</button>
+              <button data-rate="0.92" class="rate-btn px-2 py-1 rounded-md bg-amber-500 text-white">正常</button>
+              <button data-rate="1.2" class="rate-btn px-2 py-1 rounded-md text-muted">1.2x</button>
+            </div>
           </div>
         </div>
       </div>
@@ -866,7 +874,9 @@
       showHighlights: true,
       fontSize: 'md', // 'sm' | 'md' | 'lg'
       theme: 'light', // 'light' | 'sepia' | 'dark'
-      ttsRate: 0.95,
+      ttsRate: 0.92,
+      selectedVoiceIndex: -1,
+      availableVoices: [],
       isSpeakingAll: false,
       speakingSentIdx: -1,
       revealedSentences: {}, // key: `${storyId}:${sentIdx}` -> true
@@ -889,6 +899,7 @@
         if (parsed.theme) state.theme = parsed.theme;
         if (parsed.fontSize) state.fontSize = parsed.fontSize;
         if (parsed.displayMode) state.displayMode = parsed.displayMode;
+        if (typeof parsed.selectedVoiceIndex === 'number') state.selectedVoiceIndex = parsed.selectedVoiceIndex;
         if (Array.isArray(parsed.customStories) && parsed.customStories.length) {
           state.stories = [...BUILTIN_STORIES, ...parsed.customStories];
         }
@@ -907,6 +918,7 @@
           theme: state.theme,
           fontSize: state.fontSize,
           displayMode: state.displayMode,
+          selectedVoiceIndex: state.selectedVoiceIndex,
           customStories
         }));
       } catch (e) {
@@ -952,7 +964,7 @@
       return list;
     }
 
-    // ==================== SPEECH SYNTHESIS (NATIVE CAPACITOR + WEB TTS) ====================
+    // ==================== SPEECH SYNTHESIS (BRITISH EN-GB NATIVE + WEB TTS) ====================
     let speechSessionId = 0;
 
     function getNativeTts() {
@@ -962,6 +974,97 @@
         }
       } catch (e) {}
       return null;
+    }
+
+    function scoreBritishVoice(v) {
+      const lang = (v.lang || '').replace('_', '-').toLowerCase();
+      const name = (v.name || v.voiceURI || '').toLowerCase();
+      if (!lang.startsWith('en')) return -1;
+
+      let score = 0;
+      if (lang === 'en-gb' || lang.startsWith('en-gb')) score += 100;
+      else if (lang.startsWith('en-au') || lang.startsWith('en-ie')) score += 40;
+      else score += 10;
+
+      // Strongly prefer neural / natural / network / Google UK voices over robotic local ones
+      if (name.includes('neural') || name.includes('natural')) score += 60;
+      if (name.includes('network') || name.includes('online')) score += 45;
+      if (name.includes('google')) score += 30;
+      if (name.includes('uk') || name.includes('british') || name.includes('gb')) score += 25;
+      // Known high-quality Google Android en-GB voices (gba, gbb, gbc, gbd, rjs, fis)
+      if (/-(gba|gbb|gbc|gbd|rjs|fis)-/.test(name)) score += 35;
+      if (v.localService === false) score += 20;
+      return score;
+    }
+
+    function formatVoiceLabel(v, rankIdx) {
+      const lang = (v.lang || '').replace('_', '-').toUpperCase();
+      const raw = (v.name || v.voiceURI || '').toLowerCase();
+      const isGb = lang.startsWith('EN-GB');
+      const isHq = raw.includes('network') || raw.includes('neural') || raw.includes('natural') || v.localService === false;
+      const prefix = isGb ? '英式' : (lang.startsWith('EN-US') ? '美式' : lang);
+      const tag = isHq ? ' · 自然人聲' : '';
+
+      // Friendly short name for Android Google voices
+      if (raw.includes('-gba-')) return `${prefix}女聲 A${tag}`;
+      if (raw.includes('-gbb-')) return `${prefix}男聲 B${tag}`;
+      if (raw.includes('-gbc-')) return `${prefix}女聲 C${tag}`;
+      if (raw.includes('-gbd-')) return `${prefix}男聲 D${tag}`;
+      if (raw.includes('-rjs-')) return `${prefix}男聲 R${tag}`;
+      if (raw.includes('-fis-')) return `${prefix}女聲 F${tag}`;
+      if (v.name && v.name.length <= 24) return `${prefix} · ${v.name}`;
+      return `${prefix}人聲 #${rankIdx + 1}${tag}`;
+    }
+
+    async function loadVoices() {
+      const selectEl = document.getElementById('voice-select');
+      const nativeTts = getNativeTts();
+      let rawVoices = [];
+
+      if (nativeTts && typeof nativeTts.getSupportedVoices === 'function') {
+        try {
+          const res = await nativeTts.getSupportedVoices();
+          rawVoices = Array.isArray(res && res.voices) ? res.voices : [];
+        } catch (e) {
+          rawVoices = [];
+        }
+      } else if ('speechSynthesis' in window) {
+        try {
+          rawVoices = window.speechSynthesis.getVoices() || [];
+        } catch (e) {
+          rawVoices = [];
+        }
+      }
+
+      if (!rawVoices.length) return;
+
+      // Keep original index so Capacitor Android receives the exact voice index
+      const scored = rawVoices
+        .map((v, originalIndex) => ({ v, originalIndex, score: scoreBritishVoice(v) }))
+        .filter(item => item.score > 0)
+        .sort((a, b) => b.score - a.score);
+
+      // Prefer showing en-GB voices first (up to 12 options)
+      const gbVoices = scored.filter(item => (item.v.lang || '').replace('_', '-').toLowerCase().startsWith('en-gb'));
+      const displayList = (gbVoices.length ? gbVoices : scored).slice(0, 12);
+
+      state.availableVoices = rawVoices;
+
+      if (!displayList.length) return;
+
+      // Auto-select best British voice if user hasn't picked a valid one yet
+      const hasValidSaved = displayList.some(item => item.originalIndex === state.selectedVoiceIndex);
+      if (!hasValidSaved) {
+        state.selectedVoiceIndex = displayList[0].originalIndex;
+      }
+
+      if (selectEl) {
+        selectEl.innerHTML = displayList.map((item, idx) => {
+          const label = formatVoiceLabel(item.v, idx);
+          const selected = item.originalIndex === state.selectedVoiceIndex ? 'selected' : '';
+          return `<option value="${item.originalIndex}" ${selected}>${escapeHtml(label)}</option>`;
+        }).join('');
+      }
     }
 
     function stopSpeech() {
@@ -979,19 +1082,6 @@
       highlightSpeakingSentence(-1);
     }
 
-    function getEnglishVoice() {
-      try {
-        const voices = window.speechSynthesis.getVoices();
-        return voices.find(v => v.lang === 'en-GB' && v.name.includes('Google')) ||
-               voices.find(v => v.lang === 'en-US' && v.name.includes('Google')) ||
-               voices.find(v => v.lang.startsWith('en-GB')) ||
-               voices.find(v => v.lang.startsWith('en-US')) ||
-               voices.find(v => v.lang.startsWith('en')) || null;
-      } catch (e) {
-        return null;
-      }
-    }
-
     function speakText(text, onEnd) {
       const currentSession = ++speechSessionId;
       const nativeTts = getNativeTts();
@@ -999,14 +1089,18 @@
       if (nativeTts) {
         nativeTts.stop().catch(() => {}).finally(() => {
           if (currentSession !== speechSessionId) return;
-          nativeTts.speak({
+          const opts = {
             text: text,
-            lang: 'en-US',
+            lang: 'en-GB',
             rate: state.ttsRate,
             pitch: 1.0,
             volume: 1.0,
             category: 'ambient'
-          }).then(() => {
+          };
+          if (state.selectedVoiceIndex >= 0 && state.availableVoices[state.selectedVoiceIndex]) {
+            opts.voice = state.selectedVoiceIndex;
+          }
+          nativeTts.speak(opts).then(() => {
             if (currentSession === speechSessionId && onEnd) onEnd();
           }).catch(() => {
             if (currentSession !== speechSessionId) return;
@@ -1014,7 +1108,7 @@
             state.speakingSentIdx = -1;
             updateTtsUi();
             highlightSpeakingSentence(-1);
-            showToast('請確認手機已啟用系統文字轉語音（TTS）引擎');
+            showToast('請確認手機已安裝英式英語語音包（Google 文字轉語音）');
           });
         });
         return;
@@ -1027,10 +1121,12 @@
       try {
         window.speechSynthesis.cancel();
         const utter = new SpeechSynthesisUtterance(text);
-        utter.lang = 'en-US';
+        utter.lang = 'en-GB';
         utter.rate = state.ttsRate;
-        const voice = getEnglishVoice();
-        if (voice) utter.voice = voice;
+        utter.pitch = 1.0;
+        if (state.selectedVoiceIndex >= 0 && state.availableVoices[state.selectedVoiceIndex]) {
+          utter.voice = state.availableVoices[state.selectedVoiceIndex];
+        }
         utter.onend = () => {
           if (currentSession === speechSessionId && onEnd) onEnd();
         };
@@ -1815,6 +1911,11 @@
       });
 
       // TTS controls
+      document.getElementById('voice-select').addEventListener('change', e => {
+        state.selectedVoiceIndex = Number(e.target.value);
+        saveState();
+        speakText('Hello! Welcome to StoryBridge.');
+      });
       document.getElementById('btn-tts-play').addEventListener('click', () => speakStoryFrom(0));
       document.getElementById('btn-tts-stop').addEventListener('click', stopSpeech);
       document.querySelectorAll('.rate-btn').forEach(btn => {
@@ -2086,6 +2187,11 @@
     applyFontSize(state.fontSize);
     bindEvents();
     renderLibrary();
+    loadVoices();
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.onvoiceschanged = () => loadVoices();
+    }
+    setTimeout(() => loadVoices(), 1200);
   </script>
 </body>
 </html>
